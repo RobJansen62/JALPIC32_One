@@ -6,5 +6,3 @@ The board acts as a serial port on the PC and uses simple ASCII commands and an 
 The board supports a PIC32MX270F256B or - after a slight modification - a PIC32MX170F256B. The latter has no USB interface.
 
 Connectors on the board are compatible with an Arduino compatible shield that can be placed on the top of the board.
-
-2026-12-25

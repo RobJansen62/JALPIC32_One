@@ -3,8 +3,6 @@
 --
 -- Author: Rob Jansen, Copyright (c) 2026..2026, all rights reserved.
 --
--- Adapted-by:
---
 -- Compiler: >= jalv3
 --
 -- This file is part of jallib (https://github.com/jallib/jallib)
@@ -15,7 +13,7 @@
 --
 -- Sources: Partly reused the sources of the JALPIC One.
 -- 
--- Notes: 
+-- Notes: -
 -- 
 -- ------------------------- Constant declarations -----------------------------
 

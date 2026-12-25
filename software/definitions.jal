@@ -3,8 +3,6 @@
 --
 -- Author: Rob Jansen, Copyright (c) 2026..2026, all rights reserved.
 --
--- Adapted-by:
---
 -- Compiler: >= jalv3
 
 -- This file is part of jallib (https://github.com/jallib/jallib)
@@ -14,7 +12,7 @@
 --
 -- Sources: Partly reused the sources of the JALPIC One.
 -- 
--- Notes: 
+-- Notes: -
 -- 
 -- -------------------------------- Pins ---------------------------------------
 
@@ -45,7 +43,6 @@ const byte RESPONSE_OK             = 0x00
 const byte RESPONSE_ERROR          = 0x01 
 const byte RESPONSE_TIMEOUT        = 0x02
 const byte RESPONSE_UNKNOWN        = 0x03 
-const byte RESPONSE_NO_FLASH_AGENT = 0x04 
 const byte RESPONSE_NONE           = 0xFF 
 
 -- ------------------------- Variable declarations -----------------------------

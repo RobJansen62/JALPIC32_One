@@ -3,8 +3,6 @@
 --
 -- Author: Rob Jansen, Copyright (c) 2026..2026, all rights reserved.
 --
--- Adapted-by:
---
 -- Compiler: >= jalv3
 --
 -- This file is part of jallib (https://github.com/jallib/jallib)
@@ -13,7 +11,7 @@
 -- Description: Program the data from the program buffer into PIC32.
 --              Supports PIC32PIC32MX170F256B and PIC32PIC32MX270F256B (default).
 --              
--- Sources: Programming-specification PICPIC32.
+-- Sources: PIC32-Flash-Programming-Specification-DS60001145
 -- 
 -- Notes:-
 -- 

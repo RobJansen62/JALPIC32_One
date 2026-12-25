@@ -1,14 +1,10 @@
 #
 # Title: JALPIC control program.
 #
-# Author: Rob Jansen, Copyright (c) 2019..2019, all rights reserved.
-#
-# Adapted-by:
-#
-# Compiler:
+# Author: Rob Jansen, Copyright (c) 2026..2026, all rights reserved.
 #
 # This file is part of jallib (https://github.com/jallib/jallib)
-# Released under the BSD license (http://www.opensource.org/licenses/bsd-license.php)
+# Released under the ZLIB license (http://www.opensource.org/licenses/zlib-license.html)
 #
 # Sources:
 #
@@ -23,7 +19,6 @@
 import sys
 import os
 import serial
-from time import sleep
 
 # Serial settings.
 default_baudrate = 115200

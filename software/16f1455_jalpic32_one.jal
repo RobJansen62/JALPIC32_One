@@ -18,8 +18,7 @@
 --    PIC via its own serial port to the USB. 
 -- *) Supports PIC32PIC32MX170F256B and PIC32PIC32MX270F256B (default).
 --
--- The PIC16F1455 uses the JTAG interface of the PIC32. A flash agent is used 
--- for programming the PIC32. 
+-- The PIC16F1455 uses the JTAG interface of the PIC32.
 --
 -- Sources: Partly reused the sources of the JALPIC One.
 --

@@ -15,7 +15,7 @@
 --              
 -- Sources: Programming-specification PICPIC32.
 -- 
--- Notes: Uses a flash agent for certain programming fuctions.
+-- Notes:-
 -- 
 -- ------------------------- Constant declarations -----------------------------
 -- Debug option.
@@ -117,10 +117,6 @@ end if
 -- Some administration for the program buffer.
 var dword program_address
 var byte  program_index
-
--- Flash agent start address.
-var dword flash_agent_address
-var dword flash_agent_size
 
 -- Buffer used to store the data of one Intel Hex line item in dword format.
 var dword pic32_buffer[MAX_DWORD_BUFFER]
@@ -598,8 +594,6 @@ function programmer_start() return bit is
    success = pic32_check_device_status() 
    -- New program cycle. 
    program_address = PIC32_NO_ADDRESS 
-   flash_agent_address = PIC32_NO_ADDRESS
-   flash_agent_size = 0
    -- Release reset so that the CPU can execute the (PE) instructions.
    pic32_reset = HIGH
 

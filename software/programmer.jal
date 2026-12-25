@@ -1,0 +1,845 @@
+-- -----------------------------------------------------------------------------
+-- Title: PIC32 low voltage programmer (LVP).
+--
+-- Author: Rob Jansen, Copyright (c) 2026..2026, all rights reserved.
+--
+-- Adapted-by:
+--
+-- Compiler: >= jalv3
+--
+-- This file is part of jallib (https://github.com/jallib/jallib)
+-- Released under the ZLIB license (http://www.opensource.org/licenses/zlib-license.html)
+-- 
+-- Description: Program the data from the program buffer into PIC32.
+--              Supports PIC32PIC32MX170F256B and PIC32PIC32MX270F256B (default).
+--              
+-- Sources: Programming-specification PICPIC32.
+-- 
+-- Notes: Uses a flash agent for certain programming fuctions.
+-- 
+-- ------------------------- Constant declarations -----------------------------
+-- Debug option.
+-- const DEBUG_PROGRAMMER = TRUE
+
+-- PIC32MX170F256B and PIC32MX270F256B device constants. 
+const dword PIC32_DEVICE_ID_170          = 0x0661_0053 
+const dword PIC32_DEVICE_ID_270          = 0x0660_0053 
+const dword PIC32_DEVICE_ID_ADDRESS      = 0x1F00_F220
+const dword PIC32_DEVICE_ID_MASK         = 0x0FFF_FFFF -- Four MSB's are version.
+const dword PIC32_VIRTUAL_FLASH_ADDRESS  = 0x9D00_0000 -- Not used.
+const dword PIC32_PHYSICAL_FLASH_ADDRESS = 0x1D00_0000
+const dword PIC32_PHYSICAL_RAM_ADDRESS   = 0x0000_0000
+const dword PIC32_NVMCON_ADDRESS         = 0xBF80_F400 -- Used for flash row write.
+const dword PIC32_FAST_DATA_ADDRESS      = 0xFF20_0000
+const dword PIC32_NO_ADDRESS             = 0xFFFF_FFFF -- Used for programming.
+const dword PIC32_FLASH_SIZE             = 0x0003_FFFF -- 256k. Used for blank check.
+const byte  PIC32_ROW_SIZE               = 32          -- Dwords, 128 bytes.
+
+-- Configuration registers 0..3 addresses and masks. Used at verfication.
+const dword PIC32_CONFIGURATION_ADDRESSES[] = {
+   0x1FC0_0BF0, 0x1FC0_0BF4, 0x1FC0_0BF8, 0x1FC0_0BFC
+}
+-- Configuration masks 0..3 for the PIC32MX170F256, see Programming 
+-- Specification, table 18.1. In the last mask the user-id is removed.
+const dword PIC32_170_CONFIGURATION_MASKS[] = {
+   0x110F_FC1F,  0x03DF_F7A7, 0x0007_0077, 0xF000_0000
+}
+
+-- Configuration masks 0..3 for the PIC32MX270F256, see Programming 
+-- Specification, table 18.1. In the last mask the user-id is removed.
+const dword PIC32_270_CONFIGURATION_MASKS[] = {
+   0x1107_FC1F,  0x03DF_F7A7, 0x0007_8777, 0xF000_0000 
+}
+
+-- Flash row write instructions. Consists of two parts. The steps in between
+-- are handeld in the procedure pic32_initiate_flash_row_write().
+const dword FLASH_ROW_WRITE_1_2[] = {
+   -- Step 1.
+   0x3405_4003, 0x3406_8000, 0x3407_4000, 0x3C11_AA99, 
+   0x3631_6655, 0x3C12_5566, 0x3652_99AA, 0x3C10_0000,
+   -- Step 2
+   0x3C04_BF80, 0x3484_F400
+}
+
+const dword FLASH_ROW_WRITE_9_13[] = {
+   -- Step 9.
+   0x8C88_0000, 0x3108_0800, 0x1500_FFFD, 0x0000_0000,
+   -- Step 10.
+   0xAC91_0010, 0xAC92_0010, 0xAC86_0008,
+   -- Step 11.
+   0x8C88_0000, 0x0106_4024, 0x1500_FFFD, 0x0000_0000,
+   -- Step 12.
+   0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000,
+   -- Step 13. 
+   0xAC87_0004
+}
+
+-- PIC32 MTAP commands. All commands are 5 bits.
+const byte MTAP_COMMAND = 0x07
+const byte MTAP_SW_MTAP = 0x04
+const byte MTAP_SW_ETAP = 0x05
+const byte MTAP_IDCODE  = 0x01
+const byte MTAP_COMMAND_LENGTH = 5
+
+-- PIC32 ETAP commands. All commands are 5 bits.
+const byte ETAP_ADDRESS   = 0x08
+const byte ETAP_DATA      = 0x09
+const byte ETAP_CONTROL   = 0x0A
+const byte ETAP_EJTAGBOOT = 0x0C
+const byte ETAP_FASTDATA  = 0x0E
+const byte ETAP_COMMAND_LENGTH = 5
+
+-- PIC32 MCHP commands. All commands are 1 byte.
+const byte MCHP_STATUS        = 0x00
+const byte MCHP_ASSERT_RST    = 0xD1
+const byte MCHP_DE_ASSERT_RST = 0xD0
+const byte MCHP_ERASE         = 0xFC 
+const byte MCHP_FLASH_ENABLE  = 0xFE
+const byte MCHP_FLASH_DISABLE = 0xFD
+const byte MHCP_COMMAND_LENGTH = 8
+
+-- ------------------------- Variable declarations -----------------------------
+-- The program buffer is the buffer used for programming one row.
+-- A complete row needs to be programmed. We need a large array for that.
+-- When using jav2 we need a library. When using jalv3 we can define the large array.
+
+-- const bit JAL2_COMPILER = TRUE -- Remove comments when using the jalv2 compiler.
+
+if defined(JAL2_COMPILER) then
+   -- Setup the large array. Total size is PIC32_ROW_SIZE * 4 = 128 bytes.
+   const dword LARGE_ARRAY_2_SIZE = PIC32_ROW_SIZE
+   const dword LARGE_ARRAY_2_VARIABLE_SIZE = 4      -- Dwords
+   include large_array_2 
+   alias program_buffer is large_array_2
+else
+   var dword program_buffer[PIC32_ROW_SIZE]
+end if 
+-- Some administration for the program buffer.
+var dword program_address
+var byte  program_index
+
+-- Flash agent start address.
+var dword flash_agent_address
+var dword flash_agent_size
+
+-- Buffer used to store the data of one Intel Hex line item in dword format.
+var dword pic32_buffer[MAX_DWORD_BUFFER]
+
+-- ------------------------- Functions and Procedures --------------------------              
+
+-- PIC32 set mode. Only the TMS data is relevant. TDO is set to zero
+-- and TDI is ignored. LSB is clocked out first.
+procedure pic32_set_mode(byte in mode, byte in nr_of_bits) is
+
+   var bit tms_bit at mode:0
+
+   tdo_pin = LOW 
+   for nr_of_bits loop
+      tms_pin = tms_bit
+      tck_pin = HIGH
+      _usec_delay(1)
+      tck_pin = LOW
+      mode = mode >> 1
+   end loop 
+
+end procedure
+
+
+-- Send a the given command to the PIC32, no data is read. 
+-- Data is clocked out with LSB first. 
+procedure pic32_send_command(byte in command, byte in nr_of_bits) is
+
+   var bit command_bit at command:0 -- LSB out first.
+
+   -- Start with TMS header 1100. We can use set_mode if we swap the bits.
+   pic32_set_mode(0b0000_0011, 4) -- At the end of this cycle, TMS = 0.
+   
+   -- Send all LSB's of the command - except for the last one - with TMS = 0.
+   for nr_of_bits - 1 loop
+      tdo_pin = command_bit
+      tck_pin = HIGH
+      _usec_delay(1)
+      tck_pin = LOW
+      command = command >> 1
+   end loop
+
+   -- Send the last (MSB) bit of the command with TMS = 1
+   tms_pin = HIGH
+   tdo_pin = command_bit   
+   tck_pin = HIGH
+   _usec_delay(1)
+   tck_pin = LOW
+
+   -- End with TMS footer 10. We can use set_mode if we swap the bits.
+   pic32_set_mode(0b0000_0001, 2) -- At the end of this cycle, TMS = 0.
+
+end procedure
+
+
+-- Transfer dword data to and from the PIC32 and return the data read. 
+-- If less than 32 bits are transferred, data will be right aligned.
+-- Data is clocked in/out with LSB first. 
+function pic32_xfer_data(dword in data_out, byte in nr_of_bits) return dword is
+
+   var dword data_in
+   var bit data_bit_in  at data_in: 31 -- LSB in first.
+   var bit data_bit_out at data_out:0  -- LSB out first.
+
+   -- Start with TMS header 100. We can use set_mode if we swap the bits.
+   pic32_set_mode(0b0000_0001, 3) -- At the end of this cycle, TMS = 0.
+
+   -- Transfer all data in and out - except for the last (MSB) bit - with TMS = 0.
+   for nr_of_bits - 1 loop
+      tdo_pin = data_bit_out
+      tck_pin = HIGH
+      _usec_delay(1)
+      data_bit_in = tdi_pin
+      tck_pin = LOW
+      data_out = data_out >> 1
+      data_in = data_in >> 1
+   end loop
+
+   -- Transfer last (MSB) bit of data with TMS = 1
+   tms_pin = HIGH
+   tdo_pin = data_bit_out -- MSb.
+   tck_pin = HIGH
+   _usec_delay(1)
+   data_bit_in = tdi_pin
+   tck_pin = LOW
+
+   -- End with TMS footer 10. We can use set_mode if we swap the bits.
+   pic32_set_mode(0b0000_0001, 2) -- At the end of this cycle, TMS = 0.
+
+   -- Always right align the data read in case less than 32 bits where read.
+   for 32 - nr_of_bits loop
+      data_in = data_in >> 1
+   end loop
+
+   return data_in
+
+end function
+
+
+-- Quickly send 32 bits of data in/out of the device. Data is clocked 
+-- in/out with LSB first. Note: ETAP_FASTDATA and ETAP_ADDRESS must be set. 
+-- Returns the data when successfull or 0xAABB_CCDD when timeout occured.
+function pic32_xfer_fast_data(dword in data_out) return dword is
+
+   const word TIMEOUT = 50_000 
+
+   var dword data_in
+   var word timeout_counter
+   var bit data_bit_in  at data_in: 31 -- LSB in first.
+   var bit data_bit_out at data_out:0  -- LSB out first.
+   var bit success
+
+   timeout_counter = 0
+   repeat
+      -- Start with TMS header 100. We can use set_mode if we swap the bits.
+      pic32_set_mode(0b0000_0001, 3) -- At the end of this cycle, tms is LOW.
+      tdo_pin = LOW -- PrAcc clocked in must be zero.
+      -- Read that the acknowledge.
+      tck_pin = HIGH
+      _usec_delay(1)
+      success = tdi_pin -- PrAcc clocked out must be one.
+      tck_pin = LOW
+      timeout_counter = timeout_counter + 1
+   until success | (timeout_counter == TIMEOUT)
+
+   -- Transfer all data in and out - except for the last (MSB) bit - with TMS = 0.
+   for 31 loop
+      tdo_pin = data_bit_out
+      tck_pin = HIGH
+      _usec_delay(1)
+      data_bit_in = tdi_pin
+      tck_pin = LOW
+      data_out = data_out >> 1
+      data_in = data_in >> 1
+   end loop
+
+   -- Transfer last (MSB, bit 32) bit of data with TMS = 1
+   tms_pin = HIGH
+   tdo_pin = data_bit_out -- MSb.
+   tck_pin = HIGH
+   _usec_delay(1)
+   data_bit_in = tdi_pin
+   tck_pin = LOW
+
+   -- End with TMS footer 10. We can use set_mode if we swap the bits.
+   pic32_set_mode(0b0000_0001, 2) -- At the end of this cycle, TMS = 0.
+ 
+   if (timeout_counter == TIMEOUT) then
+      return 0xAABB_CCDD -- To show that reading failed. 
+   else
+      return data_in
+   end if 
+
+end function
+
+
+-- Write an instruction to the PIC32 and execute it. 
+procedure pic32_xfer_instruction(dword in instruction) is
+
+   -- Timeout value.
+   const word TIMEOUT = 10_000 
+
+   var dword status 
+   var word timeout_counter
+
+   pic32_send_command(ETAP_CONTROL, ETAP_COMMAND_LENGTH)
+   timeout_counter = 0
+   -- Check if Processor Access bit (18) is set.
+   repeat
+      _usec_delay(10)
+     status = pic32_xfer_data(0x0004_C000, 32)
+     timeout_counter = timeout_counter + 1
+     -- PrACC bit must be set. 
+   until ((status & 0x0004_0000) != 0) | (timeout_counter == TIMEOUT) 
+   pic32_send_command(ETAP_DATA, ETAP_COMMAND_LENGTH)
+   -- Send instruction, result can be ignored.
+   pic32_xfer_data(instruction, 32)
+   -- Execute the instruction, result can be ignored.
+   pic32_send_command(ETAP_CONTROL, ETAP_COMMAND_LENGTH)  
+   pic32_xfer_data(0x0000_C000, 32) 
+
+end procedure
+
+
+-- Check the device status return TRUE if the PIC32 is ready.
+-- This function forces the MCLR of the PIC32 to LOW.
+function pic32_check_device_status() return bit is
+
+
+   -- Device is ready when CFGRDY = 1 and FCBUSY = 0.
+   const byte READY_MASK   = 0b0000_1100
+   const byte DEVICE_READY = 0b0000_1000
+   -- Timeout value.
+   const word TIMEOUT = 10_000 
+
+   var word timeout_counter
+   var byte status
+   var bit success
+
+   pic32_reset = LOW
+   _usec_delay(1_000)
+   pic32_set_mode(0b0001_1111, 6)
+   pic32_send_command(MTAP_SW_MTAP, MTAP_COMMAND_LENGTH)
+   pic32_set_mode(0b0001_1111, 6)
+
+   -- Poll the status.
+   timeout_counter = 0
+   repeat
+      pic32_send_command(MTAP_COMMAND, MTAP_COMMAND_LENGTH) 
+      _usec_delay(10)
+      status = byte(pic32_xfer_data(MCHP_STATUS, MHCP_COMMAND_LENGTH))
+      success = ((status & READY_MASK) == DEVICE_READY)
+      timeout_counter = timeout_counter + 1
+   until success | (timeout_counter == TIMEOUT)
+ 
+   return success
+
+end function
+
+
+-- Get the deviceid from the PIC32. The procedure is not desribed in 
+-- the programming specification. We do not use the PE since that
+-- returns a word while the DeviceID is a dword. The four MSB's of
+-- the device ID are the chip version and are left out
+function pic32_get_device_id() return dword is
+
+   var dword id 
+
+   pic32_set_mode(0b0001_1111, 6)
+   pic32_send_command(MTAP_IDCODE, MTAP_COMMAND_LENGTH)
+   id = (pic32_xfer_data(0, 32) & PIC32_DEVICE_ID_MASK)
+ 
+   return id
+
+end function
+
+
+-- Erase the device. This is self timed so we wait for completion but
+-- a timeout is used to prevent hang up. We use this version without
+-- using the PE since the PE CHIP_ERASE does not work. 
+function pic32_erase_device() return bit is
+
+   -- Device is ready when CFGRDY = 1 (bit 3) and FCBUSY = 0 (bit 2).
+   const byte READY_MASK   = 0b0000_1100
+   const byte DEVICE_READY = 0b0000_1000
+   -- Timeout value.
+   const word TIMEOUT = 10_000 
+
+   var word timeout_counter
+   var byte status
+   var bit erased
+
+   pic32_send_command(MTAP_SW_MTAP, MTAP_COMMAND_LENGTH)
+   pic32_set_mode(0b0001_1111, 6)
+   pic32_send_command(MTAP_COMMAND, MTAP_COMMAND_LENGTH)
+   -- Transfer status command, result can be ignored. 
+   pic32_xfer_data(MCHP_ERASE, MHCP_COMMAND_LENGTH)
+   timeout_counter = 0
+   repeat
+      -- MHCP_DE_ASSERT_RST is not required for PIC32MX devices.
+      _usec_delay(10_000)
+      status = byte(pic32_xfer_data(MCHP_STATUS, MHCP_COMMAND_LENGTH))
+      erased = ((status & READY_MASK) == DEVICE_READY)
+      timeout_counter = timeout_counter + 1
+   until erased | (timeout_counter == TIMEOUT)
+
+   return erased
+
+end function
+
+
+-- Before programming the pic32 it must be placed in serial execution mode.
+-- Returns TRUE when succesful.
+function pic32_enter_serial_execution_mode() return bit is
+
+   var byte status
+   var bit status_ok = FALSE
+
+   if pic32_check_device_status() then -- Forces MCLR low.
+      pic32_send_command(MTAP_SW_MTAP, MTAP_COMMAND_LENGTH)
+      pic32_set_mode(0b0001_1111, 6)
+      pic32_send_command(MTAP_COMMAND, MTAP_COMMAND_LENGTH)
+      status = byte(pic32_xfer_data(MCHP_STATUS, MHCP_COMMAND_LENGTH))
+      -- Bit 7 is the Code Protection State bit. If 1 it is NOT code protected.
+      if ((status & 0b1000_0000) != 0) then
+         status_ok = TRUE
+         pic32_send_command(MTAP_SW_ETAP, ETAP_COMMAND_LENGTH)
+         pic32_set_mode(0b0001_1111, 6)      
+         -- Put CPU in serial execution mode.
+         pic32_send_command(ETAP_EJTAGBOOT, ETAP_COMMAND_LENGTH)   
+      end if 
+   end if 
+
+   -- Allow the CPU to execute the commands.
+   pic32_reset = HIGH 
+
+   return status_ok
+
+end function
+
+
+-- Read one dword of data from the giver address and return the data. 
+function pic32_read_from_address(dword in address) return dword is
+
+   var dword data
+
+   -- Load Fast Data register address to s3.
+   data = 0x3C13_0000 | (PIC32_FAST_DATA_ADDRESS >> 16)
+   pic32_xfer_instruction(data)
+   -- Load memory address to be read into t0.
+   data = 0x3C08_0000 | (address >> 16)
+   pic32_xfer_instruction(data)
+   -- Load memory address to be read into t0.
+   data = 0x3508_0000 | (address & 0x0000_FFFF)
+   pic32_xfer_instruction(data)
+   -- Read data.
+   pic32_xfer_instruction(0x8D09_0000)
+   -- Store data in Fast Data register
+   pic32_xfer_instruction(0xAE69_0000)
+   pic32_xfer_instruction(0x0000_0000) -- Nop.
+   -- Shift out data.
+   pic32_send_command(ETAP_FASTDATA, ETAP_COMMAND_LENGTH)
+   data = pic32_xfer_fast_data(0x0000_0000)
+
+   return data
+
+end function
+
+
+-- Check if the Flash is erased. Returns TRUE when device is blank.
+-- We only test a limited number of Flash addresses.
+function pic32_blank_check_device() return bit is
+
+   const word BLANK_CHECK_SIZE = 512
+
+   var dword address
+   var word index
+   var bit success
+
+   -- Check starts at the first Flash location.
+   address = PIC32_PHYSICAL_FLASH_ADDRESS
+   success = TRUE
+   index = 0
+   while success & (index < BLANK_CHECK_SIZE) loop
+      success = (pic32_read_from_address(address) == 0xFFFF_FFFF)
+      address = address + 4
+      index = index + 4
+   end loop
+
+   return success
+
+end function
+
+
+-- Download one row of data from the program buffer to RAM.
+procedure pic32_download_data_block() is
+
+   var dword data, offset
+   var byte index
+
+   -- Initialize SRAM base address to 0xA000_0000
+   pic32_xfer_instruction(0x3C10_A000)
+   offset = 0
+   -- Transfer the data of one row.
+   for PIC32_ROW_SIZE using index loop
+      -- Bits 31:16.
+      data = 0x3C08_0000 | (program_buffer[index] >> 16)
+      pic32_xfer_instruction(data)
+      -- Bits 15:0.
+      data = 0x3508_0000 | (program_buffer[index] & 0x0000_FFFF)
+      pic32_xfer_instruction(data)
+      -- Offset increments by 4.
+      data = 0xAE08_0000 | offset
+      pic32_xfer_instruction(data)
+      offset = offset + 4
+   end loop
+
+  if defined(DEBUG_PROGRAMMER) then
+      print_string(serial, "Data block downloaded to address 0xA000_0000:\r\n")
+      data = 0xA000_0000
+      index = 0
+      -- Read the data from RAM to see if it was downloaded.
+      for PIC32_ROW_SIZE loop
+         print_dword_hex(serial, pic32_read_from_address(data))
+         data = data + 4
+         serial = " "
+         -- Add CR LF after writing 4 words.
+         index = index + 1
+         if (index % 4) == 0 then
+            print_crlf(serial)
+         end if 
+      end loop
+      print_crlf(serial)
+   end if 
+
+end procedure
+
+
+-- Write one row of the downloaded data from RAM to Flash memory.
+-- Returns TRUE when succesful.
+function pic32_initiate_flash_row_write() return bit is
+
+   var dword data
+   var byte index
+
+   -- Transfer instructions of step 1 to step 2.
+   for count(FLASH_ROW_WRITE_1_2) using index loop
+      pic32_xfer_instruction(FLASH_ROW_WRITE_1_2[index])
+   end loop
+
+   -- Step 3 to step 4 are not for PIC32MX.
+   -- Step 5. Set the Flash row to be programmed. Physical address from hexfile.
+   data = 0x3C08_0000 | (program_address >> 16) 
+   pic32_xfer_instruction(data)
+   data = 0x3508_0000  | (program_address & 0x0000_FFFF) 
+   pic32_xfer_instruction(data)
+   pic32_xfer_instruction(0xAC88_0020)
+   -- Step 6. Set the physical source address of the SRAM (offet is 64).
+   data = 0x3C10_0000 | (PIC32_PHYSICAL_RAM_ADDRESS >> 16) 
+   pic32_xfer_instruction(data)
+   data = 0x3610_0000  | (PIC32_PHYSICAL_RAM_ADDRESS & 0x0000_FFFF) 
+   pic32_xfer_instruction(data)
+   pic32_xfer_instruction(0xAC90_0040)
+   -- Step 7 is not needed. Step 8. 
+   pic32_xfer_instruction(0xAC85_0000)
+   _usec_delay(6)
+
+   -- Transfer instructions of step 9 to step 13.
+   for count(FLASH_ROW_WRITE_9_13) using index loop
+      pic32_xfer_instruction(FLASH_ROW_WRITE_9_13[index])
+   end loop
+
+   -- Check the WRERR bit by reading the contents of the NVMCON register.
+   data = pic32_read_from_address(PIC32_NVMCON_ADDRESS) 
+   -- Add a NOP to clear the WRERR.
+   pic32_xfer_instruction(0x0000_0000)
+
+   if defined(DEBUG_PROGRAMMER) then
+      print_string(serial, "NVMCON register contains: ")
+      print_dword_hex(serial, data)
+      print_crlf(serial)
+   end if 
+
+   -- WERR bit (13) must be cleared.
+   return (data & 0x0000_2000) == 0
+
+end function 
+
+
+procedure programmer_init() is
+
+   -- Make sure the spi pins are not interfering with the pins of the PIC32.
+   tms_direction = INPUT  
+   tck_direction = INPUT  
+   tdo_direction = INPUT  
+   tdi_direction = INPUT
+   -- The program address starts normally at PIC32_PHYSICAL_FLASH_ADDRESS which is not 0.
+   pic32_reset = HIGH  
+
+end procedure
+
+
+-- Start the programmer and return TRUE when successful.
+function programmer_start() return bit is
+
+   var bit success
+
+   tms_pin = LOW
+   tck_pin = LOW
+   tdo_pin = LOW
+   tms_direction = OUTPUT
+   tck_direction = OUTPUT
+   tdo_direction = OUTPUT 
+   -- Check if device is ready. This forces MCLR to low.
+   success = pic32_check_device_status() 
+   -- New program cycle. 
+   program_address = PIC32_NO_ADDRESS 
+   flash_agent_address = PIC32_NO_ADDRESS
+   flash_agent_size = 0
+   -- Release reset so that the CPU can execute the (PE) instructions.
+   pic32_reset = HIGH
+
+   return success
+
+end function
+
+
+-- Stop the programmer.
+procedure programmer_stop() is
+
+   pic32_set_mode(0b0001_1111,5)
+   -- Assert MCLR and keep it active for some time.
+   pic32_reset = LOW
+   _usec_delay(1_000)
+   programmer_init() -- This will also release the reset.
+
+end procedure
+
+
+-- Map the program address from the given address to the start address of a row.
+procedure set_program_start_address(dword in address) is
+
+   if defined(DEBUG_PROGRAMMER) then
+      print_string(serial, "Initial address: ")
+      print_dword_hex(serial, address)
+      print_crlf(serial)
+      print_string(serial, "Initial program index : ")
+      print_byte_hex(serial, program_index)
+      print_crlf(serial)
+   end if 
+
+   if ((address % (PIC32_ROW_SIZE * 4)) == 0) then
+      -- Address starts at the beginning of a row.
+      program_address = address
+      program_index = 0
+   else
+      -- Set address to the start of the row to program, address is in bytes.
+      program_address = address - (address % (PIC32_ROW_SIZE * 4))
+      -- Set row_index to position in buffer, program_index is in dwords.
+      program_index = (byte(address - program_address) / 4)
+   end if 
+
+   if defined(DEBUG_PROGRAMMER) then
+      print_string(serial, "Start program address: ")
+      print_dword_hex(serial, program_address)
+      print_crlf(serial)
+      print_string(serial, "New program index : ")
+      print_byte_hex(serial, program_index)
+      print_crlf(serial)
+   end if 
+
+end procedure
+
+
+-- Program a row of data from the program buffer to the Flash of the PIC32. 
+-- Returns TRUE when successful
+function program_row() return bit is
+
+   if defined(DEBUG_PROGRAMMER) then
+      -- Show the data we programmed on the given address.
+      var byte index
+      print_string(serial, "Program address: ")
+      print_dword_hex(serial, program_address)
+      print_string(serial, "\r\nProgram data:\r\n")
+      index = 0
+      for PIC32_ROW_SIZE loop
+         print_dword_hex(serial, program_buffer[index])
+         serial = " "
+         index = index + 1
+         if (index % 4) == 0 then
+           print_crlf(serial)
+         end if 
+      end loop
+      print_crlf(serial)
+   end if 
+
+   -- First download one row of data from the program buffer to RAM.
+   pic32_download_data_block()
+   -- Now program the row from RAM to Flash and return the result.
+   return pic32_initiate_flash_row_write()
+
+end function
+
+
+-- Fill the program buffer with 0xFFFF_FFFF, this prevents writing data to locations 
+-- that are not addressed.
+procedure clear_program_buffer() is
+
+   var byte index
+
+   for PIC32_ROW_SIZE using index loop
+      program_buffer[index] = 0xFFFF_FFFF
+   end loop
+
+end procedure
+
+
+-- Convert the data of one Intel Hex line into the PIC32 dword format and store
+-- it in the global buffer. Return the converted number of bytes.
+function hex_data_to_pic32() return byte is
+
+     var dword data 
+     var byte parse_index, buffer_index
+
+      parse_index = 0   
+      buffer_index = 0
+
+      -- First 4 bytes are the the address with LSB first.
+      while (parse_index < bytes_in_parse_buffer)  & (buffer_index < MAX_DWORD_BUFFER) loop
+         -- Bytes are swapped in the Intel Hex file.
+         data = dword(parse_buffer[parse_index + 3]) << 24
+         data = data | dword(parse_buffer[parse_index + 2]) << 16
+         data = data | dword(parse_buffer[parse_index + 1]) << 8
+         data = data | dword(parse_buffer[parse_index])
+         pic32_buffer[buffer_index] = data
+         parse_index = parse_index + 4
+         buffer_index = buffer_index + 1
+      end loop
+
+      return buffer_index
+
+end function
+
+
+-- Program one row. Note that programming is only done when
+-- a row is full or when an address is no longer adjacent. 
+-- Returns TRUE when successful.
+function program_one_row(bit in last_row) return bit is
+
+   var dword address
+   var byte index, bytes_in_buffer
+   var bit success
+
+   success = TRUE -- All is OK if we do not yet need to program anything.
+   if last_row then
+      -- Only needed when there is still data in the program buffer that we
+      -- did not yet program.
+      if (program_index != 0) then
+         success = program_row()
+      end if 
+   else 
+      -- Not the last row. First copy the parsed hex file data to the local buffer. 
+      -- Convert the Intel Hex data and store it in the global buffer.
+      -- This includes the address, skipped later.
+      bytes_in_buffer = hex_data_to_pic32()
+
+      -- See if this is a new program cycle. Initialize some variables.
+      if (program_address == PIC32_NO_ADDRESS) then
+         -- Set program start address.
+         set_program_start_address(pic32_buffer[0])
+         clear_program_buffer()
+      end if
+
+      -- The program address must match of be adjacent.
+      if !((program_address == pic32_buffer[0]) | 
+         ((program_address + (4 * dword(program_index))) == pic32_buffer[0])) then
+         -- Not adjacent, program any remaining data if present.
+         if (program_index != 0) then
+            success = program_row()
+         end if 
+         set_program_start_address(pic32_buffer[0])
+         clear_program_buffer()
+      end if 
+
+      -- Copy the data to the program buffer, if any left.
+      index = 1 -- Dword data starts here.
+      while (program_index < PIC32_ROW_SIZE) & (index < bytes_in_buffer) loop
+         program_buffer[program_index] = pic32_buffer[index]
+         program_index = program_index + 1
+         index = index + 1 -- Note: Used later for remaining data.
+      end loop
+
+      -- Is the program buffer full?
+      if (program_index == PIC32_ROW_SIZE) then
+         -- Yes program it.
+         success = program_row()
+         clear_program_buffer()
+         -- Expected next address
+         program_address = program_address + (4 * dword(PIC32_ROW_SIZE))
+         program_index = 0
+      end if
+
+   end if 
+   
+   return success
+
+end function
+
+
+-- Verify the contents of the received Intel Hex line item with the contents of the
+-- PIC32 using the address given in the Intel Hex line item.
+function verify_one_line() return bit is
+
+   var dword address
+   var dword data, data_mask
+   var byte index, bytes_in_buffer
+   var byte mask_check
+   var bit success
+
+   -- Convert the data.
+   bytes_in_buffer = hex_data_to_pic32()
+
+   -- Data masking is needed for the configuration registers.
+   data_mask = 0xFFFF_FFFF -- Initially no masking.
+   address = pic32_buffer[0]
+   for count(PIC32_CONFIGURATION_ADDRESSES) using mask_check loop
+      if (address == PIC32_CONFIGURATION_ADDRESSES[mask_check]) then
+         if (pic32_id == PIC32_DEVICE_ID_170) then
+            data_mask = PIC32_170_CONFIGURATION_MASKS[mask_check]
+         else
+            data_mask = PIC32_270_CONFIGURATION_MASKS[mask_check]
+         end if 
+      end if 
+      address = address + 4
+   end loop
+
+   success = TRUE
+   address = pic32_buffer[0]
+   index = 1 -- Start with the first dword data.
+   -- Read the data from one row and compare with the content of the program buffer.
+   while success & (index < bytes_in_buffer)  loop
+      data = pic32_read_from_address(address) & data_mask
+      success = (data == (pic32_buffer[index] & data_mask))
+ 
+      if defined(DEBUG_PROGRAMMER) then
+         print_string(serial, "Comparing hex data: ")
+         print_dword_hex(serial, pic32_buffer[index] & data_mask)
+         print_string(serial, " from address: ")
+         print_dword_hex(serial, address)
+         print_string(serial, " with PIC32 data: ")
+         print_dword_hex(serial, data)
+         print_crlf(serial)
+      end if 
+ 
+      index = index + 1
+      address = address + 4 -- Offset 4.
+   end loop
+      
+   return success
+
+end function
+

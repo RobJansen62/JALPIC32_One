@@ -1,0 +1,38 @@
+-- -----------------------------------------------------------------------------
+-- Title: JALPIC32 One blink sample program. 
+--
+-- Author: M Matthew Schinkel, Copyright (c) 2026..2026, all rights reserved.
+--
+-- Adapted-by:
+--
+-- Compiler: >= jalv3
+--
+-- This file is part of jallib (https://github.com/jallib/jallib)
+-- Released under the ZLIB license (http://www.opensource.org/licenses/zlib-license.html)
+-- 
+-- Description: Blinks the board LED once per second (500 ms on / 500 ms off).
+--
+-- -------------------------------------------------------------------------------
+include 32mx270f256b                 -- target device (PIC32MX1/2, MIPS32 M4K)
+pragma target clock 40_000_000       -- oscillator frequency
+pragma target OSC   FRC_SPLL         -- internal 8 MHz FRC through the system PLL (/2 x20 /2)
+pragma target image pfm              -- 3 KB boot flash: PFM app + boot block
+pragma target WDT   DISABLED         -- watchdog
+--
+enable_digital_io()                  -- all pins digital (RB14 has an analog function)
+_usec_delay(100_000)                 -- wait for power to stabilize
+
+-- Set all input pins on weak pull-up. Only 16 lower bits are used of dword.
+CNPUA = dword(0b0000_0000_0001_1111) -- RA0..RA4
+CNPUB = dword(0b1101_1111_1111_1111) -- RB0..RB15, but not RB13.
+
+-- Board LED.
+alias led is pin_B13
+pin_B13_direction = OUTPUT
+
+forever loop
+   led = ON
+   _usec_delay(500_000)             -- 500 ms
+   led = OFF
+   _usec_delay(500_000)
+end loop

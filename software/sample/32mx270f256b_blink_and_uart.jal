@@ -1,0 +1,71 @@
+-- -----------------------------------------------------------------------------
+-- Title: JALPIC32 One blink and uart sample program.
+--
+-- Author: Rob Jansen, Copyright (c) 2026..2026, all rights reserved.
+--
+-- Adapted-by:
+--
+-- Compiler: >= jalv3
+--
+-- This file is part of jallib (https://github.com/jallib/jallib)
+-- Released under the ZLIB license (http://www.opensource.org/licenses/zlib-license.html)
+-- 
+-- Description: This sample program sends dots (.) to the serial port of the 
+--              USART and will echo all characters it receives.
+--
+-- -------------------------------------------------------------------------------
+include 32mx270f256b
+
+pragma target clock 40_000_000
+pragma target OSC   FRC_SPLL
+pragma target image pfm
+pragma target WDT   DISABLED
+
+enable_digital_io()
+_usec_delay(100_000)  -- Let the supply settle.
+
+-- Set all input pins on weak pull-up. Only 16 lower bits are used of dword.
+CNPUA = dword(0b0000_0000_0001_1111) -- RA0..RA4
+CNPUB = dword(0b1101_1111_1111_0011) -- RB0..RB15, but not RB2, RB3 and RB13.
+
+-- UART definitions.
+const serial_hw_baudrate = 115_200
+-- UART pins. RB2 is receive, RB3 is transmit.
+alias serial_hw_rx_pps is PPS_IN_U1RX_RPB2 
+alias serial_hw_pin_rx_direction is pin_B2_direction
+alias serial_hw_tx_pps is RPB3R   
+alias serial_hw_pin_tx_direction is pin_B3_direction
+-- Include serial hardwware library and initialize.
+include serial_hardware
+serial_hw_init()
+
+-- LED defintions.
+alias led is pin_B13
+alias led_direction is pin_B13_direction
+led_direction = OUTPUT
+led = TRUE -- High means LED is on.
+
+-- Variables.
+var byte char
+var dword counter = 10
+var bit toggle = TRUE
+
+forever loop                                                       
+   
+   -- If there is a char, echo it back.
+	if (serial_hw_read(char))	then
+		serial_hw_write(char)	-- That's the echo...
+	end if
+
+   -- Code block below prints a dot, every now and then, to signal
+   -- the pic is alive, waiting to receiver character from the host.
+   -- The LED will be blinkin.g
+	counter = counter - 1      
+	if (counter == 0) then     
+	   counter = 200_000       
+      serial_hw_data = "."	   
+      toggle = !toggle
+      led = toggle
+   end if
+
+end loop

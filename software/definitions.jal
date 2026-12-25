@@ -1,0 +1,70 @@
+-- -----------------------------------------------------------------------------
+-- Title: Definitions for the JALPIC32 One.
+--
+-- Author: Rob Jansen, Copyright (c) 2026..2026, all rights reserved.
+--
+-- Adapted-by:
+--
+-- Compiler: >= jalv3
+
+-- This file is part of jallib (https://github.com/jallib/jallib)
+-- Released under the ZLIB license (http://www.opensource.org/licenses/zlib-license.html)
+-- 
+-- Description: Defines all global definitions for the JALPIC32 One.
+--
+-- Sources: Partly reused the sources of the JALPIC One.
+-- 
+-- Notes: 
+-- 
+-- -------------------------------- Pins ---------------------------------------
+
+-- ------------------------- Constant declarations -----------------------------
+const LED_ON  = TRUE
+const LED_OFF = FALSE
+
+const byte MAX_ASCII_BUFFER = 64 -- Holds ASCII character.
+const byte MAX_BYTE_BUFFER  = 32 -- Converted to bytes only half the size of ASCII. 
+const byte MAX_DWORD_BUFFER = 8  -- Converted to dword only a quarter the size of bytes. 
+
+-- Special character declarations.
+const byte CARRIAGE_RETURN = 0x0D
+const byte LINE_FEED       = 0x0A  
+const byte COMMA           = 0x2C
+const byte ESCAPE          = 0x1B
+const byte CTRL_C          = 0x03
+const byte COLON           = 0x3A
+const byte SPACE           = 0x20
+ 
+-- Return values for parsing the Intel Hex file.
+const byte IHEX_DATA  = 1
+const byte IHEX_END   = 2
+const byte IHEX_ERROR = 3
+
+-- Response values to be sent back. Will be converted to ASCII.
+const byte RESPONSE_OK             = 0x00 
+const byte RESPONSE_ERROR          = 0x01 
+const byte RESPONSE_TIMEOUT        = 0x02
+const byte RESPONSE_UNKNOWN        = 0x03 
+const byte RESPONSE_NO_FLASH_AGENT = 0x04 
+const byte RESPONSE_NONE           = 0xFF 
+
+-- ------------------------- Variable declarations -----------------------------
+-- The USB buffer holds the bytes received via the USB connection.
+var byte usb_buffer[MAX_ASCII_BUFFER]
+var byte bytes_in_usb_buffer
+
+-- The line item buffer holds the data of one line, ended by CR + LF
+var byte line_item_buffer[MAX_ASCII_BUFFER]
+var byte bytes_in_line_item_buffer
+
+-- The parse bufer holds the address and the data extracted from Intel Hex
+-- formatted data that was present in the line item buffer.
+var byte parse_buffer[MAX_BYTE_BUFFER]
+var byte bytes_in_parse_buffer
+
+-- PIC device id of the connected PIC, can be one of 
+-- PIC32PIC32MX170F256B or PIC32PIC32MX270F256B (default)
+var dword pic32_id
+
+
+

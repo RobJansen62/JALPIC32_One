@@ -1,0 +1,599 @@
+-- -----------------------------------------------------------------------------
+-- Title: USB interface and main program for the JALPIC32_One.
+--
+-- Author: Rob Jansen, Copyright (c) 2026..2026, all rights reserved.
+--
+-- Adapted-by:
+--
+-- Compiler: >= jalv3
+--
+-- This file is part of jallib (https://github.com/jallib/jallib)
+-- Released under the ZLIB license (http://www.opensource.org/licenses/zlib-license.html)
+-- 
+-- Description: Software of the interface between the USB and the application
+-- PIC32. This program support the following major functions:
+-- *) Interface with the USB port, acting as a serial port.
+-- *) Program/Erase/Verify the application PIC32.
+-- *) Act as a terminal on the USB, redirecting the RS232 data from the application
+--    PIC via its own serial port to the USB. 
+-- *) Supports PIC32PIC32MX170F256B and PIC32PIC32MX270F256B (default).
+--
+-- The PIC16F1455 uses the JTAG interface of the PIC32. A flash agent is used 
+-- for programming the PIC32. 
+--
+-- Sources: Partly reused the sources of the JALPIC One.
+--
+-- Notes: The final program must be compiled with all DEBUG options disabled. 
+-- 
+-- -------------------------------------------------------------------------------
+-- chip setup
+include 16f1455                            -- Target processor.
+
+-- ------------------------------- Pragmas -------------------------------------
+pragma target clock         48_000_000
+
+-- Settings for internal oscillator and system clock 48 MHz.
+pragma target OSC           INTOSC_NOCLKOUT -- Internal oscillator
+pragma target CLKOUTEN      DISABLED        -- CLKOUT function 
+pragma target PLLMULT       N3X             -- PLL Multipler, 16 MHz x 3 = 48 MHz
+pragma target CPUDIV        P1              -- NO CPU system divide
+pragma target USBLSCLK      F48MHZ          -- System clock expects 48 MHz
+pragma target PLLEN         ENABLED         -- 3x or 4x PLL
+pragma target FCMEN         DISABLED        -- Fail-Safe Clock Monitor
+pragma target WRT           DISABLED        -- Write protectio
+pragma target STVR          ENABLED         -- Stack Overflow or Underflow will cause a Reset
+pragma target LPBOR         DISABLED        -- Low-Power BOR
+pragma target IESO          DISABLED        -- Internal/External Switchover Mode 
+pragma target PWRTE         ENABLED         -- Power up timer
+pragma target BROWNOUT      DISABLED        -- Brownout detection
+pragma target WDT           CONTROL         -- Watchdog 
+pragma target MCLR          Internal        -- Internal reset
+pragma target LVP           ENABLED         -- Use low-voltage programming
+pragma target VOLTAGE       MAXIMUM         -- brown out voltage
+pragma target CP            DISABLED        -- Program memory code protection 
+OSCCON = 0b1111_1100                        -- Select PLL,3x, 16MHz internal oscillator
+
+-- Enable weak pull-up for port A and set all pins of port C to input.
+OPTION_REG_WPUEN = FALSE     
+WPUA  = 0b0011_1000 
+TRISC = 0b0011_1111  
+
+enable_digital_io()
+
+-- -------------------------------- Pins ---------------------------------------
+-- TJAG pins for PIC32MX270F256B.
+-- Note. The TMS pin for PIC32MX170F256B is NOT RB5 (pin 14) but RB11 (pin 22)!
+alias tms_direction is pin_c0_direction 
+alias tck_direction is pin_c1_direction  
+alias tdi_direction is pin_c2_direction  
+alias tdo_direction is pin_c3_direction  
+alias tms_pin       is pin_C0 -- Pin 10 -- Connected to TMS (RB5) of PIC32 = Pin 14
+alias tck_pin       is pin_C1 -- Pin 9  -- Connected to TCK (RB8) of PIC32 = Pin 17
+alias tdi_pin       is pin_C2 -- Pin 8  -- Connected to TDO (RB9) of PIC32 = Pin 18
+alias tdo_pin       is pin_C3 -- Pin 7  -- Connected to TDI (RB7) of PIC32 = Pin 16
+
+-- Reset pin connected to PIC32.
+alias pic32_reset  is pin_A4 -- Pin 3. Reset.
+pin_A4_direction = OUTPUT
+
+-- Active LED.
+alias led is pin_A5 -- Pin 2
+pin_A5_direction = OUTPUT
+
+-- Serial connection.
+alias pin_RX_direction is pin_RX_DT_direction
+alias pin_TX_direction is pin_TX_CK_direction
+
+-- ------------------------- Constant declarations -----------------------------
+-- Serial baudrate.
+const serial_hw_baudrate = 115_200
+-- We use the serial driver on an interrupt basis. 
+include serial_hw_int_cts
+alias serial is serial_hw_data
+
+-- Control states for main loop
+const byte CONTROL_IDLE                        = 0
+const byte CONTROL_PARSE_INPUT                 = 1
+const byte CONTROL_PROGRAM_ROW                 = 2
+const byte CONTROL_VERIFY_LINE                 = 4
+const byte CONTROL_ERASE_DEVICE                = 5
+const byte CONTROL_BLANK_CHECK                 = 6
+const byte CONTROL_DEVICE_ID                   = 7
+const byte CONTROL_RESET                       = 8
+const byte CONTROL_START_PROGRAMMER            = 9
+const byte CONTROL_STOP_PROGRAMMER             = 10
+const byte CONTROL_TERMINAL_MODE               = 11
+const byte CONTROL_ENTER_SERIAL_EXECUTION_MODE = 12
+
+-- 10 Seconds wait time for new data when active (e.g waiting for Intel hex data).
+const dword MAX_WAIT_TIME = 1_000_000
+
+-- -------------------------- Includes go here --- -----------------------------
+-- Note: Always compile with all Debug settings disabled in all include files.
+include definitions
+include intel_hex_parser
+include programmer
+
+-- Use the USB driver on an interrupt basis. This makes timing and/or delays
+-- in the main not critical.
+-- Increase the default receive buffer of the USB library. Default is 0x10.
+const byte USB_CDC_RX_BUFFER_SIZE = MAX_ASCII_BUFFER
+const USB_INTERRUPT_DRIVEN = TRUE 
+include usb_serial
+
+-- ------------------------- Variable declarations -----------------------------
+var dword timeout_counter
+var dword data
+var byte counter
+var byte character
+var byte index
+var byte main_control_state, next_control_state
+var byte response
+var byte parse_type
+var bit line_end_received, line_item_received
+var bit terminal_mode
+var bit verify_only
+var bit message_given
+
+-- ------------------------- Functions and Procedures --------------------------
+
+-- Make character uppercase, if not already.
+function uppercase(byte in character) return byte is
+
+   if (character >= 0x61) then
+      return (character - 0x20)
+   else
+      return character
+   end if
+
+end function
+
+
+-- Parse the data in the line item buffer and return true if the given token if found.
+function parse_line_item(byte in token[]) return bit is
+
+   var byte buffer_index
+   var byte token_index
+
+   token_index = 0
+   buffer_index = 0
+   while (token_index < count(token)) & (buffer_index < bytes_in_line_item_buffer) loop
+      if (uppercase(line_item_buffer[buffer_index]) == token[token_index]) then 
+         token_index = token_index + 1
+      else
+         -- No match (yet), try again.
+         token_index = 0
+      end if  
+      buffer_index = buffer_index + 1
+   end loop
+   return (token_index == count(token))
+
+end function
+
+
+-- Flush the line item but also clear the line item received for a new reception
+-- and reset the timeout counter.
+procedure flush_line_item_buffer() is
+
+  bytes_in_line_item_buffer = 0
+  line_item_received = FALSE
+
+end procedure
+
+
+-- Reset the status of the device to the intial state.
+procedure reset_status() is
+
+   main_control_state = CONTROL_IDLE
+   next_control_state = CONTROL_IDLE
+   bytes_in_usb_buffer = 0
+   timeout_counter = 0
+   line_end_received = FALSE
+   line_item_received = FALSE
+   response = RESPONSE_NONE
+   programmer_init()
+   terminal_mode = FALSE
+   message_given = FALSE
+   pin_TX_direction = INPUT
+   -- Request device id so we know which PIC32 is installed.
+   pic32_id = pic32_get_device_id()
+
+end procedure
+
+-- ------------------------------- Main Program  ------------------------------- 
+-- When starting up, reset the application PIC.
+pic32_reset = FALSE  
+_usec_delay(200_000)
+pic32_reset = TRUE
+led = OFF
+
+-- Initialize all used libraries.
+usb_serial_init()
+serial_hw_init()
+programmer_init()
+-- Initialize the watchdog for 16 seconds timeout (blank check takes time).
+WDTCON = 0b0001_1101
+
+-- Initialize global variables.
+reset_status()
+
+-- Main loop starts here.
+forever loop
+
+   -- Always trigger the watchdog.
+   asm clrwdt
+
+   -- Check if USB device has been configured by the HOST.
+   if (usb_cdc_line_status() !=  0x00) then
+      if !message_given then
+         if defined(DEBUG) then
+            print_string(serial_hw_data,"USB Configured.\r\n")
+         end if 
+         message_given = TRUE
+      end if 
+   end if
+
+
+   -- See if we are in terminal mode. If so we just copy data from USB
+   -- to serial and the other way around and we ignore all other stuff until 
+   -- escape (0x1B) or ctrl-c (0x03) is entered by the client.
+   if terminal_mode then
+      if usb_serial_read(character) then
+         if (character == CTRL_C) | (character == ESCAPE) then
+            -- Escape resets everything to the intial values.
+            reset_status()
+            response = RESPONSE_OK
+         else
+            -- Echo all characters.
+            serial_hw_data = character
+         end if
+      end if
+      if serial_hw_read(character) then
+         usb_serial_data = character
+      end if 
+   else
+      -- Normal operation, check for input USB character and buffer it. 
+      if usb_serial_read(character) then
+         -- OS-es use different endings of lines. There are three options:
+         -- 1) CR + LF
+         -- 2) CR
+         -- 3) LF
+         -- When CR or LF is received while no data is received this will
+         -- be ignored. Spaces in the input are also ignored.
+         if (character == SPACE) then
+            -- Ignore spaces.
+         elsif (character == CARRIAGE_RETURN) then
+            if (bytes_in_usb_buffer > 0) then
+               line_end_received = TRUE
+            end if
+         elsif  (character == LINE_FEED) then
+            if (bytes_in_usb_buffer > 0) then
+               line_end_received = TRUE
+            end if
+         elsif (bytes_in_usb_buffer < MAX_ASCII_BUFFER) then
+            usb_buffer[bytes_in_usb_buffer] = character
+            bytes_in_usb_buffer = bytes_in_usb_buffer + 1
+         end if
+         -- We can have 0 bytes if we receive CR + LF so skip that case.
+         if line_end_received then
+            if defined(DEBUG) then
+               print_string(serial_hw_data,"Bytes Received: ")
+               print_byte_dec(serial_hw_data,bytes_in_usb_buffer)
+               print_crlf(serial_hw_data)
+            end if 
+            -- Copy this data to the line item buffer as to free up this buffer so
+            -- that new data can be received while other processing is done.
+            for bytes_in_usb_buffer using index loop
+               line_item_buffer[index] = usb_buffer[index]
+            end loop
+            bytes_in_line_item_buffer = bytes_in_usb_buffer
+            bytes_in_usb_buffer = 0
+            line_item_received = TRUE
+            line_end_received = FALSE
+         end if
+      end if
+   end if
+
+  -- Main controller.
+   case main_control_state of
+    
+      CONTROL_IDLE:
+      block
+         if line_item_received then
+            -- This should be a command, parse it.
+            if parse_line_item("!P") then
+               -- Put in programming mode, then wait for the hexfile.
+               verify_only = FALSE
+               timeout_counter = 0
+               main_control_state = CONTROL_START_PROGRAMMER
+               next_control_state = CONTROL_PARSE_INPUT
+            elsif parse_line_item("!E") then
+               -- Erase flash and configuration words.
+               main_control_state = CONTROL_START_PROGRAMMER
+               next_control_state = CONTROL_ERASE_DEVICE
+            elsif parse_line_item("!V") then
+               -- Verify device.
+               verify_only = TRUE
+               timeout_counter = 0
+               main_control_state = CONTROL_START_PROGRAMMER
+               next_control_state = CONTROL_PARSE_INPUT
+            elsif parse_line_item("!B") then
+               -- Blank check flash.
+               main_control_state = CONTROL_START_PROGRAMMER
+               next_control_state = CONTROL_BLANK_CHECK
+            elsif parse_line_item("!R") then
+               -- Reset device and second PIC.
+               main_control_state = CONTROL_RESET
+               next_control_state = CONTROL_IDLE
+            elsif parse_line_item("!A") then
+               -- Are we alive? Check the device ID of the second PIC.
+               main_control_state = CONTROL_START_PROGRAMMER
+               next_control_state = CONTROL_DEVICE_ID
+            elsif parse_line_item("!T") then
+               -- Terminal mode. This is special since it disables all other
+               -- functions.
+               pin_TX_direction = OUTPUT
+               terminal_mode = TRUE
+               response = RESPONSE_OK  
+             else
+               -- Unknown command.
+               response = RESPONSE_UNKNOWN 
+            end if
+            flush_line_item_buffer() 
+         end if
+
+      end block
+
+       CONTROL_RESET:
+      block
+         -- We always do that independent of the state of the parser or the
+         -- programmer.
+         if defined(DEBUG) then 
+            print_string(serial_hw_data,"Reset.\r\n")
+         end if
+         reset_status()
+         pic32_reset = FALSE  -- Reset is active low.
+         _usec_delay(1_000)
+         pic32_reset = TRUE
+         response = RESPONSE_OK
+      end block
+
+      CONTROL_DEVICE_ID:
+      block
+         pic32_id = pic32_get_device_id()
+         if defined(DEBUG) then 
+            print_string(serial_hw_data,"DeviceID is: ")
+            print_dword_hex(serial, pic32_id)
+            print_crlf(serial)
+         end if
+         if (pic32_id == PIC32_DEVICE_ID_170) | (pic32_id == PIC32_DEVICE_ID_270) then
+            response = RESPONSE_OK
+         else
+            response = RESPONSE_ERROR
+         end if 
+         main_control_state = CONTROL_STOP_PROGRAMMER
+      end block
+
+      CONTROL_BLANK_CHECK:
+      block
+         if pic32_blank_check_device() then
+            response = RESPONSE_OK
+            if defined(DEBUG) then
+               print_string(serial,"Device is blank.\r\n")
+            end if 
+         else
+            response = RESPONSE_ERROR
+            if defined(DEBUG) then
+               print_string(serial,"Device is NOT blank.\r\n")
+            end if 
+         end if 
+         main_control_state = CONTROL_STOP_PROGRAMMER
+      end block
+
+      CONTROL_ERASE_DEVICE:
+      block
+         -- Erase does not use the PE.
+         if pic32_erase_device() then
+            response = RESPONSE_OK
+            if defined(DEBUG) then
+               print_string(serial,"Erase successful.\r\n")
+            end if
+         else
+            response = RESPONSE_ERROR
+            if defined(DEBUG) then
+               print_string(serial,"Erase failed.\r\n")
+            end if
+         end if
+         main_control_state = CONTROL_STOP_PROGRAMMER -- We are done!
+      end block
+
+      CONTROL_ENTER_SERIAL_EXECUTION_MODE:
+      block
+         if pic32_enter_serial_execution_mode() then
+            -- Note: When programming of verifying it starts with parsing the
+            --       Intel Hex file and not the command itself so we need to
+            --       acknowledge that here after the serial execution mode was 
+            --       started successfully. Also see CONTROL_PARSE_INPUT.
+            if (next_control_state == CONTROL_PARSE_INPUT) then
+               response = RESPONSE_OK
+            end if 
+            -- We are not done yet, see what's next. 
+            main_control_state = next_control_state
+            if defined(DEBUG) then
+               print_string(serial,"Serial execution mode active.\r\n")
+            end if 
+         else
+            response = RESPONSE_ERROR
+            if defined(DEBUG) then
+               print_string(serial,"Serial exection mode NOT active.\r\n")
+            end if 
+            main_control_state = CONTROL_STOP_PROGRAMMER
+         end if 
+      end block
+
+      -- Start the Intel Hex parser. If we do not get any data for too long
+      -- we will stop and send a timeout error.
+      CONTROL_PARSE_INPUT:
+      block
+         if line_item_received  then
+            timeout_counter = 0
+            -- Parse the Intel Hex line and free the line item buffer.
+            if parse_hex_line(parse_type) then
+               if defined(DEBUG) then
+                  print_string(serial_hw_data,"Data parsed.\r\n")
+               end if 
+               if defined(DEBUG_PARSER) then
+                  if (parse_type == PARSE_TYPE_DATA) then
+                     print_parse_buffer() 
+                  end if 
+               end if 
+               -- Note: RESPONSE is sent after the row was programmed or verified
+               --       successfully. Also see CONTROL_ENTER_SERIAL_EXECUTION_MODE.
+               if verify_only then
+                  -- Verify one row.
+                   main_control_state = CONTROL_VERIFY_LINE  
+               else
+                  -- Program one row.
+                  main_control_state = CONTROL_PROGRAM_ROW  
+               end if 
+             else
+               if defined(DEBUG) then
+                  print_string(serial_hw_data,"Parse error.\r\n")
+               end if 
+               response = RESPONSE_ERROR
+               main_control_state = CONTROL_STOP_PROGRAMMER
+            end if
+            flush_line_item_buffer()
+         else
+            _usec_delay(10) -- Some time is needed to create the timeout.
+            timeout_counter = timeout_counter + 1
+            if (timeout_counter == MAX_WAIT_TIME) then
+               response = RESPONSE_TIMEOUT
+               main_control_state = CONTROL_STOP_PROGRAMMER
+            end if 
+         end if
+      end block
+
+
+      -- Program or verify one row of the device.
+      CONTROL_PROGRAM_ROW:
+      block
+         if (parse_type == PARSE_TYPE_DATA) then
+            if defined(DEBUG_PARSER) then
+               print_parse_buffer() 
+            end if 
+            -- Program one row (when full).
+            if program_one_row(FALSE) then
+               -- Send response so that the host knows it can continue.
+              response = RESPONSE_OK
+               -- One row programmed so we can look for the next input.
+               main_control_state = CONTROL_PARSE_INPUT
+               if defined(DEBUG) then
+                     print_string(serial_hw_data,"Program one row.\r\n")
+               end if
+            else
+               if defined(DEBUG) then
+                     print_string(serial_hw_data,"Program row failed.\r\n")
+               end if
+               response = RESPONSE_ERROR
+               main_control_state = CONTROL_STOP_PROGRAMMER
+            end if
+         elsif (parse_type == PARSE_TYPE_END) then
+            -- End record we can stop the programmer when it is ready.
+            -- Always check if there is data in the last row to be programmed. 
+            if program_one_row(TRUE) then
+               response = RESPONSE_OK
+               if defined(DEBUG) then
+                  print_string(serial_hw_data,"Program last row.\r\n")
+               end if
+            else
+               if defined(DEBUG) then
+                  print_string(serial_hw_data,"Program last row failed.\r\n")
+               end if
+               response = RESPONSE_ERROR
+            end if 
+            main_control_state = CONTROL_STOP_PROGRAMMER
+         else
+            -- It is only a record that contains an address, we do nothing.  
+            -- Send response so that the host knows it can continue.
+            response = RESPONSE_OK
+            main_control_state = CONTROL_PARSE_INPUT
+         end if
+      end block
+
+     -- Program or verify one row of the device.
+      CONTROL_VERIFY_LINE:
+      block
+        if (parse_type == PARSE_TYPE_DATA) then
+            if defined(DEBUG_PARSER) then
+               print_parse_buffer() 
+            end if 
+            if verify_one_line() then
+               -- Send response so that the host knows it can continue.
+               response = RESPONSE_OK
+               -- One row verfied so we can look for the next input.
+               main_control_state = CONTROL_PARSE_INPUT
+               if defined(DEBUG) then
+                  print_string(serial_hw_data,"Verify.\r\n")
+               end if
+            else
+               response = RESPONSE_ERROR
+               main_control_state = CONTROL_STOP_PROGRAMMER
+            end if
+         elsif (parse_type == PARSE_TYPE_END) then
+            -- End record we can stop the programmer when it is ready.
+            -- Always check if there is data in the last row to be programmed. 
+            if verify_one_line() then
+               response = RESPONSE_OK
+            else
+               response = RESPONSE_ERROR
+            end if 
+           main_control_state = CONTROL_STOP_PROGRAMMER
+         else
+            -- It is only a record that contains an address, we do nothing.  
+            -- Send response so that the host knows it can continue.
+            response = RESPONSE_OK
+            main_control_state = CONTROL_PARSE_INPUT
+         end if
+      end block
+
+      CONTROL_START_PROGRAMMER:
+      block
+         if programmer_start() then
+            main_control_state = CONTROL_ENTER_SERIAL_EXECUTION_MODE
+            led = ON
+            if defined(DEBUG) then 
+               print_string(serial,"Programmer started.\r\n")
+            end if
+         else
+            response = RESPONSE_ERROR
+            main_control_state = CONTROL_STOP_PROGRAMMER
+            if defined(DEBUG) then 
+               print_string(serial,"Programmer not started.\r\n")
+            end if
+         end if
+      end block
+
+      CONTROL_STOP_PROGRAMMER:
+      block
+         -- Then stop the programmer.
+         programmer_stop()
+         led = OFF
+         if defined(DEBUG) then 
+            print_string(serial,"Programmer stopped.\r\n")
+         end if
+         main_control_state = CONTROL_IDLE 
+      end block
+
+   end case
+
+   -- See if we need to send a response via the USB.
+   if (response != RESPONSE_NONE) then
+      -- Send response as ASCII.
+      usb_serial_data = response +  0x30  
+      usb_serial_data = CARRIAGE_RETURN 
+      usb_serial_data = LINE_FEED
+      response = RESPONSE_NONE
+   end if 
+
+end loop
